@@ -38,6 +38,9 @@ jobs:
       - name: shellcheck
         run: shellcheck -S warning -e SC1083,SC2154 $(git ls-files '*.sh')
 
+      - name: UPS shutdown script tests
+        run: bash iac/scripts/ProxmoxNutClient/tests/test_ups_fast_shutdown.sh
+
   gitleaks:
     name: secret scan
     runs-on: ubuntu-latest

@@ -1,0 +1,9 @@
+[Unit]
+Description=Start the UPS fast shutdown when upsmon reports the UPS on battery
+
+[Path]
+PathExists=/run/nut/ups-fast-shutdown.trigger
+Unit=ups-fast-shutdown.service
+
+[Install]
+WantedBy=multi-user.target
