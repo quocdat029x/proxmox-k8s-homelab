@@ -1,152 +1,173 @@
-# UPS fast shutdown
+# Power loss and the boot gate
 
-What happens to the lab when mains power is lost, how it is built, and how to test it by pulling the plug.
+What happens to the lab when mains power fails and returns, what the repo does about it, and how to test it by pulling the plug.
 
-## Goal and timeline
+## Facts this design rests on
 
-The UPS is USB-attached to the NAS (`192.168.1.254`), which runs the NUT server (port 3493). The NAS is the NUT primary. The Proxmox host (`192.168.1.237`) is a NUT **secondary** (`netclient` mode). Everything on Proxmox must be off before the NAS stops, because the cluster uses NFS and Vault on the NAS.
-
-| Time after the plug is pulled | What happens | Owner |
-|---|---|---|
-| 0 s | UPS switches to battery, `ups.status` becomes `OB DISCHRG` | UPS |
-| about 2–4 s | `upsmon` on Proxmox sees `OB` (`POLLFREQ 2`), `ups-event` drops a trigger file | NUT client |
-| about 4 s | `ups-fast-shutdown.path` starts `ups-fast-shutdown.service`, which re-polls the UPS every second for 15 s | systemd |
-| about 19 s | still on battery: every running VM gets `qm shutdown <id> --timeout <n> --forceStop 1`, all in parallel | script |
-| 19 s to about 95 s | VMs stop on their own; a VM still up after its timeout is force-stopped by `qm` | script |
-| about 100–120 s | `systemctl poweroff` on the host. **Target: Proxmox off by about 2 min** | script |
-| 180 s | NAS enters Safe Mode (DSM setting), stops services, shuts down | DSM |
-| after the NAS is down | the UPS turns its output off (`Shut down UPS in Safe Mode`) | DSM + UPS |
-
-The margin between Proxmox done (about 2 min) and Safe Mode (3 min) is about 60 s. If you lengthen any VM timeout, keep `DEBOUNCE_SECONDS + VM_BUDGET_SECONDS + about 25 s` under 150 s.
-
-## Design
-
-```
-UPS --USB--> NAS (nutdrv_qx, upsd :3493, primary)
-                  |  ups@192.168.1.254
-                  v
-Proxmox host: upsmon (MODE=netclient, MONITOR ... slave)
-   ONBATT --> ups-event --> /run/nut/ups-fast-shutdown.trigger
-                                  |  ups-fast-shutdown.path
-                                  v
-                       ups-fast-shutdown.service  (--reason onbatt)
-   FSD    --> SHUTDOWNCMD --> ups-fast-shutdown-fsd.service  (--reason fsd)
-                                  |
-          qm shutdown <id> --timeout <n> --forceStop 1   (parallel)  -->  systemctl poweroff
-```
-
-- **15 s debounce.** `ups-fast-shutdown` polls `upsc` every second for 15 s. One `OL` reading aborts the run, so a flicker does not stop the lab. An unreadable UPS counts as still on battery.
-- **Two entry points, one script.** `ONBATT` plus 15 s is the normal path. `FSD` (the NAS sets it when the battery is low or DSM goes down) is the safety net and skips the debounce. A lock (`flock`) makes the two runs mutually exclusive.
-- **Graceful first.** `qm shutdown --timeout <n> --forceStop 1` sends ACPI shutdown, waits `n` seconds, and only then stops the VM. `qm stop` is used only when `qm shutdown` itself failed and the VM is still running (for example a backup lock).
-- **Parallel.** All running VMs start together. The longest timeout is listed first. A timeout above `VM_BUDGET_SECONDS` is lowered to it. The VM-ordering problem is solved by the clock, not by order: the cluster is stopped by about 95 s, the NAS at 180 s.
-- **Host last.** After every VM job has returned, `sync` and `systemctl poweroff`.
-- **Settings as code.** `iac/scripts/ProxmoxNutClient/files/ups-fast-shutdown.conf` holds the debounce, default timeout, budget and per-VM overrides (`name`, `vmid` or `prefix*` = seconds). The bastion and the deployer get 30 s because they hold no state.
-- **No secrets in git.** The NUT user and password live in Vault at `proxmox/nut-client` (fields `username`, `password`, a new path, nothing existing is changed). `install.sh` reads them with the `vault` CLI and sends them over SSH stdin into `/etc/nut/upsmon.conf` (`0640 root:nut`); they never appear in a command line or a file in the repo.
-
-### What is in the repo
-
-| Path | Purpose |
+| Fact | Source |
 |---|---|
-| `iac/scripts/ProxmoxNutClient/install.sh` | Installs everything on the host over SSH. Dry run by default, `--apply` to act |
-| `iac/scripts/ProxmoxNutClient/files/` | `ups-fast-shutdown.sh`, `ups-event.sh`, `upsmon.conf.tmpl`, `nut.conf`, `ups-fast-shutdown.conf`, systemd units |
-| `iac/scripts/ProxmoxNutClient/tests/test_ups_fast_shutdown.sh` | Tests of the plan, timeouts, abort, FSD, lock and fallbacks with fake `qm`, `upsc`, `systemctl` |
+| Only the NAS (`192.168.1.254`: Vault `8200`, NFS `2049`) is on the UPS. The Proxmox host (`192.168.1.237`) is not, so it dies the moment mains fails and can never get a warning. | stated by the lab owner; the host cannot reach the UPS |
+| Guests have `onboot=1` and no `startup` order (`qm config <id> \| grep -E 'onboot\|startup'` on VMs 101–108). | read from the host, 2026-12-07 |
+| The cluster leaves through the Proxmox host with NAT, so the NAS sees `192.168.1.237`. | `docs/architecture.md` |
+| The host has no NFS storage of its own (`/etc/pve/storage.cfg` lists only `local` and `local-lvm`). The NFS the cluster needs is mounted inside the VMs. | read from the host |
 
-This follows how the repo already manages host bootstrap (`iac/scripts/InitialSetupTFUser`, `iac/scripts/HCVault`): reviewed scripts run from the admin machine over SSH, secrets from Vault.
+Because the host dies first, nothing can shut the VMs down cleanly on a power cut; they are stopped like a pulled plug. The repo can only make the **return** safe: the guests must not start before the NAS can serve NFS and Vault.
+
+## Timeline
+
+| Time | What happens | Owner |
+|---|---|---|
+| power loss | Proxmox is off at once; the VMs die with it | physics |
+| +0 s | UPS runs the NAS on battery | UPS |
+| +1 min | NAS enters Safe Mode (DSM setting) | DSM |
+| +1 min 30 s | UPS turns its output off, about 30 s after Safe Mode (DSM: shut down UPS in Safe Mode) | DSM + UPS |
+| mains returns | UPS output stays off for 180 s, then turns on | UPS (Dat confirms the setting) |
+| +180 s | NAS boots by itself (DSM: restart automatically after a power failure) | DSM |
+| about the same time | Proxmox boots by itself (BIOS: power on after power loss) | BIOS |
+| host up | `pve-guests.service` runs `pve-boot-gate`: waits for NFS `2049` and Vault `8200` on the NAS | this repo |
+| NAS answers, or 10 min | guests start (`startall`); with the NAS up there is no delay | Proxmox |
+| after the guests are up | Vault is sealed: unseal it by hand; ESO and the NFS mounts then recover | Dat |
+
+If the power returns before the NAS reaches Safe Mode, the NAS never went down: the gate finds both ports open and the guests start at once.
+
+## The boot gate
+
+`pve-guests.service` is what starts the `onboot` guests at host boot. A drop-in adds one line to it:
+
+```
+ExecStartPre=-/usr/bin/timeout 900 /usr/local/sbin/pve-boot-gate
+```
+
+`pve-boot-gate` probes TCP `2049` and `8200` on `192.168.1.254` every 5 s and exits as soon as both answer. After 600 s it gives up waiting and exits 0 anyway, so the guests start. Every state change and the final result are logged to the journal under `pve-guests`.
+
+| Behaviour | How it is guaranteed |
+|---|---|
+| Never blocks forever | the loop stops at `GATE_TIMEOUT` (600 s); each probe is capped by `timeout`; the unit line wraps everything in `timeout 900`; the leading `-` ignores a failing exit status; the script itself always exits 0 |
+| No delay on a normal reboot | both ports answer on the first probe, so the gate returns in about 1 s |
+| Fails open | a missing `timeout` command, bad settings or a bad config file never stop the guests from starting |
+| The host's own `startall-onboot-delay` is kept | the drop-in only adds a second `ExecStartPre`; the shipped `pve-startall-delay` runs first |
+
+Settings are in `/etc/pve-boot-gate.conf` (`GATE_HOST`, `GATE_PORTS`, `GATE_TIMEOUT`, `GATE_INTERVAL`, `GATE_CONNECT_TIMEOUT`); an existing file is not overwritten by a re-install.
+
+### Why this mechanism and not another
+
+Checked against the installed Proxmox VE 8.2.2 (`/lib/systemd/system/pve-guests.service`, `/usr/share/perl5/PVE/API2/Nodes.pm`, `/usr/share/pve-manager/helpers/pve-startall-delay`) on 2026-12-07:
+
+| Option | Delays `onboot` guests on a condition? | Why |
+|---|---|---|
+| Drop-in with `ExecStartPre` on `pve-guests.service` (chosen) | yes | `pve-guests.service` is `Type=oneshot` with `ExecStart=pvesh create /nodes/localhost/startall`; `startall` is what starts the guests. A failing or slow `ExecStartPre` runs before it. `TimeoutSec=infinity` on the unit means systemd will not kill the wait, so the script bounds itself. |
+| `startup: order=N,up=S` on each VM | no | in `startall` the `up` value is a fixed `sleep` after a guest has started (3 s default for qemu); `order` only sorts guests. Neither looks at the network. |
+| Node option `startall-onboot-delay` | no | a fixed `sleep` in `pve-startall-delay`; the NAS may need longer or be faster, and it never checks. |
+| VM `hookscript` (`pre-start`) | partly | runs per VM, so it needs a config change on every VM (a change to the VM resources in OpenTofu, with plan risk on existing VMs) and a snippet on storage; a failing pre-start hook aborts that VM's start instead of failing open. |
+| A new unit `Before=pve-guests.service` | yes, but equal | works, but a drop-in on the unit that does the work is one file less and keeps ordering and logs in one place. |
+
+### Install and uninstall (Dat's step)
+
+The installer follows the repo's existing host-bootstrap pattern (`iac/scripts/HCVault`, `iac/scripts/InitialSetupTFUser`): reviewed scripts run from the admin machine over SSH. It is outside OpenTofu, so `tofu plan` is unchanged: no `.tf` file is part of this change, and no VM, disk or `vm_secret` resource is touched.
+
+```bash
+iac/scripts/ProxmoxBootGate/install.sh            # dry run: prints the plan, sends nothing
+iac/scripts/ProxmoxBootGate/install.sh --apply    # installs over SSH, then daemon-reload
+iac/scripts/ProxmoxBootGate/install.sh --uninstall --apply
+```
+
+`--apply` copies the script to `/usr/local/sbin/pve-boot-gate`, the drop-in to `/etc/systemd/system/pve-guests.service.d/boot-gate.conf`, and runs `systemctl daemon-reload`. It does not restart `pve-guests` and does not start, stop or reboot anything. Afterwards the installer prints `systemctl cat pve-guests` lines and one `pve-boot-gate --dry-run` probe.
+
+Check on the host after the install:
+
+- `systemctl cat pve-guests` shows both `ExecStartPre` lines.
+- `/usr/local/sbin/pve-boot-gate --dry-run` prints `every port answers` while the NAS is up.
+- After the next boot: `journalctl -b -u pve-guests | grep pve-boot-gate` shows `ready after Ns` or `timeout after 600s`.
 
 ### Limits worth knowing
 
-- DSM generates the NUT server's user list itself, so a dedicated NUT user cannot be added on the NAS. The client uses the monitor account DSM provides, and its credentials are stored in Vault. If DSM regenerates it, update the Vault secret and re-run `install.sh --apply`.
-- The UPS reports no runtime estimate, so the low-battery point is decided by the UPS's own charge threshold, not by time. The test records `battery.charge` to see how much margin 3 minutes leaves.
-- A host `poweroff` also makes `pve-guests` stop any guest that is left, with its own timeouts. That is a second safety net, not the plan.
-- The `vm` module sets no `startup` order, so after power returns all VMs with `onboot` start together. The shutdown order does not depend on it.
+- The gate checks that the ports answer, not that Vault is unsealed. A sealed Vault listens on `8200`, so the guests start and ESO retries until you unseal it.
+- A planned reboot of the host while the NAS is down (for example NAS maintenance) holds the guests for up to 10 minutes. Lower `GATE_TIMEOUT` in `/etc/pve-boot-gate.conf` beforehand, or start the guests by hand with `qm start <id>` (the gate does not block manual starts).
+- VMs are killed uncleanly on every power cut, because the host has no warning. etcd and databases recover from a crash but it is a risk; putting the Proxmox host on a UPS (or a second UPS) is the only way to remove it.
 
-## After power returns
+## Settings Dat sets himself
 
-| Step | Who |
-|---|---|
-| UPS output comes back when mains returns and the battery has recharged enough | UPS |
-| NAS powers on by itself (DSM: restart automatically after a power failure) | DSM |
-| Proxmox powers on by itself (BIOS/UEFI: "Restore on AC power loss" = Power On) | BIOS |
-| VMs with `onboot=1` start; check with `qm config <id> \| grep onboot` | Proxmox |
-| NAS Docker and Vault start slowly; **Vault comes up sealed and must be unsealed by hand** | Dat |
-| ESO and SecretStores recover once Vault is unsealed; NFS mounts in the cluster retry until the NAS answers | cluster |
+Only Dat can confirm these; menu wording differs by DSM version and by BIOS vendor, and nothing here has been verified on the devices.
 
-## Preconditions (before the first install)
-
-1. Your SSH key is in `root@192.168.1.237` (`ssh-copy-id`), so `ssh -o BatchMode=yes root@192.168.1.237 hostname` works.
-2. DSM: Control Panel, Hardware & Power, UPS, UPS Server tab: enable the UPS server and add `192.168.1.237` to **Permitted DiskStation Devices**. Check from the host: `upsc ups@192.168.1.254 ups.status` prints `OL ...` (not `ACCESS-DENIED`). `upsc -l 192.168.1.254` lists the UPS name; this document assumes `ups`.
-3. Vault holds `proxmox/nut-client` with `username` and `password`, only `A-Za-z0-9._~+/-` in them.
-4. Install: `iac/scripts/ProxmoxNutClient/install.sh` (read the dry run), then `install.sh --apply`.
-5. On the host: `systemctl is-active nut-monitor ups-fast-shutdown.path` prints `active` twice, and `/usr/local/sbin/ups-fast-shutdown --dry-run` lists every running VM.
-
-## DSM settings (Dat sets these in DSM, bots have no access)
-
-Control Panel, Hardware & Power (label wording differs a little between DSM versions):
+### DSM (Control Panel, Hardware & Power)
 
 | Tab | Setting | Value |
 |---|---|---|
 | General | Restart automatically after a power failure | on |
-| UPS | Enable UPS support | on, type USB UPS |
-| UPS | Time before DiskStation enters Safe Mode | **3 minutes** |
+| UPS | Enable UPS support, type USB UPS | on |
+| UPS | Time before DiskStation enters Safe Mode | **1 minute** |
 | UPS | Shut down UPS when the system enters Safe Mode | **on** |
-| UPS Server | Enable UPS server | on |
-| UPS Server | Permitted DiskStation Devices | `192.168.1.237` |
+
+DSM steps: open Control Panel, Hardware & Power, tab UPS, tick *Enable UPS support*, set the Safe Mode time to 1 minute, tick *Shut down UPS when the system enters Safe Mode*, Apply; tab General, tick *Restart automatically after a power failure*, Apply.
+
+### UPS
+
+Output turn-on delay after power returns: **180 s**. Where it is set depends on the UPS model (front panel or vendor tool). Dat confirms the model supports it and that the 30 s between Safe Mode and output off holds.
+
+### Proxmox host BIOS/UEFI
+
+Power setting *Restore on AC Power Loss* (also called *AC Back* or *After Power Loss*): **Power On**. Without it the host stays off after the outage.
+
+## Post-outage checklist
+
+In this order:
+
+- [ ] UPS and NAS are on; the NAS answers `ping 192.168.1.254`.
+- [ ] **Unseal Vault.** `curl -sk https://192.168.1.254:8200/v1/sys/health` shows `"sealed":false`.
+- [ ] Proxmox is on; `journalctl -b -u pve-guests | grep pve-boot-gate` shows `ready` or `timeout`; `qm list` shows every VM `running` (otherwise `qm start <id>`, control planes first).
+- [ ] `kubectl get nodes`: all `Ready`.
+- [ ] ESO: `kubectl get secretstores,clustersecretstores,externalsecrets -A` all `Ready` / `SecretSynced` (delete nothing, wait a few minutes after the unseal).
+- [ ] NFS mounts inside the nodes: `ssh <node> 'findmnt -t nfs,nfs4'` lists the mounts and `ls` on one answers.
+- [ ] `kubectl get pods -A` shows every pod `Running` or `Completed`, none `Pending`, none `CrashLoopBackOff`; check again after 10 minutes.
+- [ ] ArgoCD apps `Healthy` and `Synced`.
+- [ ] `chronyc tracking` is fine on the host.
 
 ## Test plan: pull the plug
 
 ### 0. Rehearsal without pulling the plug
 
-1. `ups-fast-shutdown --dry-run` on the host: expect the plan, no VM touched.
-2. `touch /run/nut/ups-fast-shutdown.trigger` while the UPS is `OL`: expect `UPS back online after 1s ... aborting` in `journalctl -u ups-fast-shutdown`, and no VM stops.
+1. `bash iac/scripts/ProxmoxBootGate/tests/test_pve_boot_gate.sh` on any machine: expect `24 passed, 0 failed`.
+2. After the install, `/usr/local/sbin/pve-boot-gate --dry-run` on the host: expect `every port answers`, no wait.
+3. Optional: set `GATE_PORTS="2049 8299"` in the environment for one `pve-boot-gate --dry-run`: expect `no answer on port(s) 8299 ... would wait up to 600s`, and a return within seconds.
 
-### 1. Go / no-go checklist
+### 1. Go / no-go
 
-- [ ] Preconditions 1–5 done; DSM table above set.
-- [ ] A recent backup of the VMs and of the NAS data you care about exists (the test stops the VMs and the NAS for real).
-- [ ] No backup, snapshot or Hyper Backup/rsync job is running or due in the next hour.
-- [ ] UPS charge is 100% and `ups.status` is `OL`.
-- [ ] Everyone who uses the lab is told it will be off for about 15 minutes.
-- [ ] You have a way to power the Proxmox host and the NAS on again (physical access or out-of-band).
-- [ ] Open four terminals: `journalctl -fu nut-monitor -u ups-fast-shutdown` on the host, `watch -n 2 qm list` on the host, `watch -n 2 upsc ups@192.168.1.254` anywhere, the DSM log.
+- [ ] Gate installed and rehearsed; DSM, UPS and BIOS settings above are set.
+- [ ] A recent backup of the VMs and of the NAS data you care about (the test cuts both for real).
+- [ ] No backup, snapshot or sync job running or due in the next hour.
+- [ ] UPS at 100%, NAS shows mains power.
+- [ ] Everyone who uses the lab knows it will be off for about 15 minutes.
+- [ ] Physical access to the host and the NAS.
+- [ ] Open: `ping` to `192.168.1.237` and `192.168.1.254`, the DSM log, and a note of wall-clock time.
 
-### 2. Timeline with expected evidence
+### 2. Timeline with expected observations
 
-Write down the wall-clock time of the pull as T0.
+Write down T0, the moment the plug is pulled.
 
-| T0 + | Expect | Where |
+| When | Expect | Where |
 |---|---|---|
-| 0–4 s | `UPS ups@192.168.1.254 on battery` | `journalctl -u nut-monitor` |
-| about 4 s | `ups-fast-shutdown: start, reason=onbatt` | `journalctl -u ups-fast-shutdown` |
-| about 19 s | `on battery for 15s (status 'OB DISCHRG'), going ahead` and one `vm <id> (<name>): shutdown, timeout <n>s, force-stop only after it` per running VM | same |
-| 19–95 s | `vm <id> (<name>): stopped` for each VM; `qm list` shows `stopped`; no `forcing stop` line unless a VM hung | same, `qm list` |
-| about 95 s | `vm shutdown finished, 0 with errors`, then `powering off the host` | same |
-| about 100–120 s | host unreachable (ping stops). **Proxmox done by 2:00** | ping |
-| 180 s | NAS: Safe Mode, then shutdown (DSM log, NAS stops answering) | DSM, ping |
-| after the NAS stops | UPS output off, UPS display off | UPS |
+| T0 | Proxmox host stops answering ping at once; the VMs are gone | ping |
+| T0 + 1 min | NAS enters Safe Mode (DSM log, services stop) | DSM log |
+| about T0 + 1 min 30 s | NAS is down and the UPS output turns off | ping, UPS display |
+| plug back in | UPS output stays off for about 180 s, then turns on | clock |
+| UPS on + a few minutes | NAS boots (DSM log) | ping |
+| about the same time | Proxmox host boots; the guests do not start yet if the NAS is still down | ping, console |
+| host up | `journalctl -b -u pve-guests` shows `waiting for 192.168.1.254 ports 2049 8200` and then `no answer ... port(s)` while the NAS boots | host journal |
+| NAS ports open | `ready after Ns ... starting the guests`; `Starting VM 101` follows | host journal |
+| Vault not unsealed yet | VMs up, ESO secrets not synced | `kubectl` |
 
-Pass criteria: every VM stopped without `forcing stop`; host off by 2:00; NAS enters Safe Mode at about 3:00 and the UPS turns off after the NAS is down; no data service of the NAS was still serving NFS to a running client when it stopped.
+Pass: the guests start after the NAS answers and before 10 minutes, the host did not hang, and the checklist ends all green after the unseal. To see the timeout path too, keep the NAS off for 10 minutes once and expect `timeout after 600s ... starting the guests anyway`.
 
 ### 3. How to abort
 
-- Before about T0 + 19 s: plug back in. The log shows `UPS back online ... aborting`, nothing stops.
-- After VM shutdowns start: they cannot be recalled. Let them finish, then power the host on and follow the recovery list.
-- To disable the mechanism for maintenance: `systemctl disable --now ups-fast-shutdown.path nut-monitor.service`. To stop a run in progress: `systemctl stop ups-fast-shutdown.service ups-fast-shutdown-fsd.service`.
+- Before the NAS reaches Safe Mode (before T0 + 1 min): plug back in; nothing on the NAS stops, and only the Proxmox host and the VMs have been cut.
+- After the host boots and the gate is waiting: nothing to abort; if you must start the guests now, run `qm start <id>` by hand (the gate does not block manual starts), or wait for the 10 minute timeout.
+- To remove the gate: `iac/scripts/ProxmoxBootGate/install.sh --uninstall --apply`.
 
-### 4. Recovery checklist after power returns
-
-- [ ] UPS and NAS are on. Unseal Vault; `curl -sk https://192.168.1.254:8200/v1/sys/health` shows `sealed: false`.
-- [ ] Proxmox is on, `qm list` shows every VM `running` (otherwise `qm start <id>` the control planes first, then the workers).
-- [ ] `kubectl get nodes` all `Ready`; no pod `Pending` or `CrashLoopBackOff` after 10 minutes.
-- [ ] SecretStores and ExternalSecrets are `Ready`; ArgoCD apps `Healthy`.
-- [ ] `systemctl is-active nut-monitor ups-fast-shutdown.path` is `active` and `upsc ups@192.168.1.254 ups.status` is `OL`.
-- [ ] Time sync and DNS fine (`chronyc tracking`, resolve a cluster name).
-
-### 5. Record
+### 4. Record
 
 | What | How |
 |---|---|
-| T0, time each VM stopped, time the host went off, time the NAS went off, time the UPS went off | clocks plus the journal |
-| Any `forcing stop` or `returned an error` line and which VM | `journalctl -u ups-fast-shutdown` |
-| `battery.charge` and `ups.load` at T0 and at the end | `upsc` |
-| Boot times back: host, NAS, Vault unsealed, cluster Ready | clocks |
-| What to change: per-VM timeouts in `ups-fast-shutdown.conf`, Safe Mode delay | edit, re-run `install.sh --apply`, dry-run again |
+| T0, NAS Safe Mode time, UPS off time, UPS on time, NAS answering, host answering, `ready` or `timeout` time | clocks plus `journalctl -b -u pve-guests` |
+| Seconds the gate waited | the `ready after Ns` line |
+| Anything `Pending`, `CrashLoopBackOff` or not synced after the unseal | the checklist |
