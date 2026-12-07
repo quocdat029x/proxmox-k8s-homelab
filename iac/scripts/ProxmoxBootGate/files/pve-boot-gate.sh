@@ -5,6 +5,7 @@ CONF="${GATE_CONF:-/etc/pve-boot-gate.conf}"
 DEFAULT_HOST="192.168.1.254"
 DEFAULT_PORTS="2049 8200"
 DEFAULT_TIMEOUT=600
+MAX_TIMEOUT=900
 DEFAULT_INTERVAL=5
 DEFAULT_CONNECT_TIMEOUT=3
 DRY_RUN=0
@@ -22,7 +23,7 @@ GATE_TIMEOUT seconds have passed, then exits 0 so the guests start either way.
 --dry-run probes each port once, prints the settings and returns at once.
 
 Settings (environment or ${CONF}): GATE_HOST (${DEFAULT_HOST}),
-GATE_PORTS ("${DEFAULT_PORTS}"), GATE_TIMEOUT (${DEFAULT_TIMEOUT}),
+GATE_PORTS ("${DEFAULT_PORTS}"), GATE_TIMEOUT (${DEFAULT_TIMEOUT}, at most ${MAX_TIMEOUT}),
 GATE_INTERVAL (${DEFAULT_INTERVAL}), GATE_CONNECT_TIMEOUT (${DEFAULT_CONNECT_TIMEOUT}).
 USAGE
 }
@@ -37,7 +38,7 @@ is_positive_int() {
 read_conf_file() {
   local key value
   [ -r "$CONF" ] || return 0
-  while IFS='=' read -r key value; do
+  while IFS='=' read -r key value || [ -n "$key" ]; do
     value="${value%\"}"
     value="${value#\"}"
     case "$key" in
@@ -63,6 +64,10 @@ load_settings() {
   if ! is_positive_int "$TIMEOUT"; then
     log "GATE_TIMEOUT '${TIMEOUT}' is not a positive integer, using ${DEFAULT_TIMEOUT}"
     TIMEOUT="$DEFAULT_TIMEOUT"
+  fi
+  if [ "$TIMEOUT" -gt "$MAX_TIMEOUT" ]; then
+    log "GATE_TIMEOUT ${TIMEOUT}s is above the ${MAX_TIMEOUT}s the unit allows, using ${MAX_TIMEOUT}"
+    TIMEOUT="$MAX_TIMEOUT"
   fi
   if ! is_positive_int "$INTERVAL"; then
     log "GATE_INTERVAL '${INTERVAL}' is not a positive integer, using ${DEFAULT_INTERVAL}"

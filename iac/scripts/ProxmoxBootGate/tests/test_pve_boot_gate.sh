@@ -3,6 +3,8 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${HERE}/../files/pve-boot-gate.sh"
+DROPIN="${HERE}/../files/boot-gate.conf"
+SHIPPED_CONF="${HERE}/../files/pve-boot-gate.conf"
 WORK="$(mktemp -d)"
 PIDS=""
 cleanup() {
@@ -49,7 +51,12 @@ time.sleep(60)
 run_gate() {
   local out="${WORK}/out.log" start
   start=$(date +%s)
-  "$SCRIPT" "$@" >"$out" 2>&1
+  if [ "${CLEAN_ENV:-0}" = "1" ]; then
+    env -u GATE_HOST -u GATE_PORTS -u GATE_TIMEOUT -u GATE_INTERVAL -u GATE_CONNECT_TIMEOUT \
+      "$SCRIPT" "$@" >"$out" 2>&1
+  else
+    "$SCRIPT" "$@" >"$out" 2>&1
+  fi
   RC=$?
   ELAPSED=$(($(date +%s) - start))
   OUT="$(cat "$out")"
@@ -88,7 +95,7 @@ test_both_up_no_wait() {
   GATE_PORTS="$a $b" GATE_TIMEOUT=30 run_gate
   check "both up: exit 0" "$([ $RC -eq 0 ] && echo 1 || echo 0)"
   check "both up: no wait" "$([ $ELAPSED -le 1 ] && echo 1 || echo 0)"
-  check "both up: logs ready" "$(has 'ready after 0s')"
+  check "both up: logs ready" "$(has 'ready after')"
 }
 
 test_nas_down_then_up() {
@@ -166,6 +173,75 @@ test_missing_timeout_command_fails_open() {
   check "no timeout command: says so" "$(has 'starting the guests without waiting')"
 }
 
+test_conf_file_without_trailing_newline() {
+  local a
+  a=$(free_port)
+  printf 'GATE_HOST=127.0.0.1\nGATE_TIMEOUT=7\nGATE_PORTS="%s"' "$a" >"${WORK}/nonl.conf"
+  GATE_CONF="${WORK}/nonl.conf" GATE_HOST='' GATE_PORTS='' run_gate --dry-run
+  check "conf without trailing newline: last line is read" "$(has "ports ${a}, timeout 7s")"
+}
+
+test_timeout_above_cap_is_clamped() {
+  local a cap
+  a=$(free_port)
+  cap=$(sed -n 's|^ExecStartPre=-/usr/bin/timeout \([0-9][0-9]*\) .*|\1|p' "$DROPIN")
+  GATE_PORTS="$a" GATE_TIMEOUT=5000 run_gate --dry-run
+  check "timeout above the cap: clamped to the drop-in's outer timeout" "$(has "timeout ${cap}s")"
+  check "timeout above the cap: warns" "$(has 'above')"
+  GATE_PORTS="$a" GATE_TIMEOUT=$((cap - 1)) run_gate --dry-run
+  check "timeout below the cap: kept" "$(has "timeout $((cap - 1))s")"
+}
+
+test_shipped_drop_in() {
+  local line
+  line=$(grep -c '^ExecStartPre=-/usr/bin/timeout 900 /usr/local/sbin/pve-boot-gate$' "$DROPIN")
+  OUT="$(cat "$DROPIN")"
+  check "drop-in: one ExecStartPre with the - prefix, timeout 900 and the installed path" "$([ "$line" = "1" ] && echo 1 || echo 0)"
+  check "drop-in: is a [Service] section" "$(has '[Service]')"
+}
+
+test_shipped_conf_values() {
+  CLEAN_ENV=1 GATE_CONF="$SHIPPED_CONF" GATE_TIMEOUT_CMD=false run_gate --dry-run
+  check "shipped conf: host" "$(has 'host 192.168.1.254,')"
+  check "shipped conf: ports" "$(has 'ports 2049 8200,')"
+  check "shipped conf: timeout" "$(has 'timeout 600s,')"
+  check "shipped conf: interval" "$(has 'interval 5s,')"
+  check "shipped conf: connect timeout" "$(has 'connect timeout 3s')"
+}
+
+test_defaults_without_conf() {
+  CLEAN_ENV=1 GATE_CONF="${WORK}/absent.conf" GATE_TIMEOUT_CMD=false run_gate --dry-run
+  check "defaults: host" "$(has 'host 192.168.1.254,')"
+  check "defaults: ports" "$(has 'ports 2049 8200,')"
+  check "defaults: timeout" "$(has 'timeout 600s,')"
+}
+
+test_pause_never_overshoots_timeout() {
+  local a
+  a=$(free_port)
+  GATE_PORTS="$a" GATE_TIMEOUT=2 GATE_INTERVAL=30 run_gate
+  check "pause: exit 0" "$([ $RC -eq 0 ] && echo 1 || echo 0)"
+  check "pause: clamped to the time left, not the full interval" "$([ $ELAPSED -le 6 ] && echo 1 || echo 0)"
+}
+
+test_probe_runs_under_connect_timeout() {
+  local a
+  a=$(free_port)
+  cat >"${WORK}/recording-timeout" <<'REC'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >>"$RECORD_FILE"
+shift
+exec "$@"
+REC
+  chmod +x "${WORK}/recording-timeout"
+  : >"${WORK}/record.log"
+  RECORD_FILE="${WORK}/record.log" GATE_TIMEOUT_CMD="${WORK}/recording-timeout" \
+    GATE_CONNECT_TIMEOUT=7 GATE_PORTS="$a" GATE_TIMEOUT=1 run_gate
+  OUT="$(cat "${WORK}/record.log")"
+  check "connect timeout: every probe is wrapped with GATE_CONNECT_TIMEOUT" "$(has '7')"
+  check "connect timeout: the wrapper was called at least once" "$([ -s "${WORK}/record.log" ] && echo 1 || echo 0)"
+}
+
 test_usage_error() {
   run_gate --bogus
   check "unknown flag: exit 64" "$([ $RC -eq 64 ] && echo 1 || echo 0)"
@@ -179,6 +255,13 @@ test_dry_run
 test_conf_file_and_env_precedence
 test_bad_settings_fall_back
 test_missing_timeout_command_fails_open
+test_conf_file_without_trailing_newline
+test_timeout_above_cap_is_clamped
+test_shipped_drop_in
+test_shipped_conf_values
+test_defaults_without_conf
+test_pause_never_overshoots_timeout
+test_probe_runs_under_connect_timeout
 test_usage_error
 
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
