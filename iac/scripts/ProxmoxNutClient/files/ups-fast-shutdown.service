@@ -1,8 +1,0 @@
-[Unit]
-Description=Shut down all VMs and the host after the UPS stayed on battery
-After=nut-monitor.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/ups-fast-shutdown --reason onbatt
-TimeoutStartSec=180

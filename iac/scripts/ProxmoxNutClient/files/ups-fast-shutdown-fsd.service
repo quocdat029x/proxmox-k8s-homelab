@@ -1,8 +1,0 @@
-[Unit]
-Description=Shut down all VMs and the host at once when the UPS server demands it
-After=nut-monitor.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/ups-fast-shutdown --reason fsd
-TimeoutStartSec=180
