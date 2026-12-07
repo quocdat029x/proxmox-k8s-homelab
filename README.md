@@ -33,6 +33,7 @@ GitOps, secrets management, private networks, and a bastion — not a `k3s` one-
             └── NAS (192.168.1.254) — HashiCorp Vault :8200  │
 ```
 
+Network diagram with every host, address and path: [docs/network.md](docs/network.md).
 Full traffic-path walkthrough with live header evidence: [docs/expose-architecture.md](docs/expose-architecture.md).
 
 ## Repo layout

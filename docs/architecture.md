@@ -54,7 +54,7 @@ Client → Cloudflare (TLS)
 
 The bastion is the **only** dual-homed host between the server VLAN and the
 unrouted k8s VNET; `ip_forward=0`, Caddy bridges HTTP. Detailed walkthrough
-with header evidence: [expose-architecture.md](expose-architecture.md).
+with header evidence: [expose-architecture.md](expose-architecture.md). Diagram of the networks and hosts: [network.md](network.md).
 
 ## Admin access
 
